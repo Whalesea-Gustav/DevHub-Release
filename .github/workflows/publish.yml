@@ -124,7 +124,10 @@ jobs:
           draft = api(endpoint)
           if not draft["draft"] or check_assets(draft) != set(expected):
               raise SystemExit("Incomplete release")
-          published = api(endpoint, "PATCH", target_commitish=root, draft=False, prerelease=False,
+          published = api(endpoint, "PATCH", tag_name=tag, target_commitish=root,
+                          draft=False, prerelease=False,
                           name="DevHub " + tag, body="", make_latest="true")
+          if published["tag_name"] != tag or published["draft"] or published["body"]:
+              raise SystemExit("Unexpected public release metadata")
           print(published["html_url"])
           PY
