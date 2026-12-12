@@ -1,0 +1,130 @@
+name: Publish desktop packages
+
+on:
+  repository_dispatch:
+    types: [publish-desktop]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-desktop
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - name: Download and verify the five release assets
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, re, urllib.parse, urllib.request
+
+          payload = json.loads(pathlib.Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["client_payload"]
+          tag = payload["tag"]
+          if not re.fullmatch(r"v(?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2}", tag):
+              raise SystemExit("Invalid version")
+          packages = ["DevHub-Windows-x64.zip", "DevHub-macOS-arm64.zip",
+                      "DevHub-macOS-x64.zip", "DevHub-Windows-x64-Setup.exe"]
+          files = payload["files"]
+          if sorted(f["name"] for f in files) != sorted(packages + ["SHA256SUMS.txt"]):
+              raise SystemExit("Unexpected asset list")
+
+          class Direct(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          opener = urllib.request.build_opener(Direct)
+          expected = {}
+          for item in files:
+              name, size, url = item["name"], item["size"], item["url"]
+              target = urllib.parse.urlsplit(url)
+              params = urllib.parse.parse_qs(target.query)
+              if (target.scheme != "https" or
+                  not re.fullmatch(r"productionresults[a-z0-9]+\.blob\.core\.windows\.net", target.netloc) or
+                  not target.path.startswith("/actions-results/") or
+                  params.get("sp") != ["r"] or params.get("sr") != ["b"] or
+                  not 0 < size <= 512 * 1024 * 1024):
+                  raise SystemExit("Invalid build artifact")
+              print("Verifying", name, flush=True)
+              digest = hashlib.sha256()
+              count = 0
+              try:
+                  with opener.open(url, timeout=90) as response, open(name, "xb") as out:
+                      while chunk := response.read(1024 * 1024):
+                          count += len(chunk)
+                          if count > size:
+                              raise ValueError()
+                          digest.update(chunk)
+                          out.write(chunk)
+              except Exception:
+                  raise SystemExit("Artifact transfer failed for " + name) from None
+              if count != size or item["digest"] != "sha256:" + digest.hexdigest():
+                  raise SystemExit("Artifact integrity check failed for " + name)
+              expected[name] = digest.hexdigest()
+          lines = pathlib.Path("SHA256SUMS.txt").read_text().splitlines()
+          if sorted(lines) != sorted(expected[name] + "  " + name for name in packages):
+              raise SystemExit("Mismatched checksums")
+          pathlib.Path("verified.json").write_text(json.dumps({"tag": tag, "digests": expected}))
+          PY
+      - name: Publish only after all uploaded digests match
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, re, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          verified = json.loads(pathlib.Path("verified.json").read_text())
+          tag, expected = verified["tag"], verified["digests"]
+          # Keep the automatic source archives tied to the channel's empty root.
+          root = "a37d42092e9b1adb8de7e7eea424ba07d269b8e3"
+
+          def api(path, method="GET", **fields):
+              args = ["gh", "api", "repos/" + repo + "/" + path, "-X", method]
+              if fields:
+                  args += ["--input", "-"]
+              return json.loads(subprocess.check_output(args, input=json.dumps(fields).encode() if fields else None))
+
+          def version(value):
+              return tuple(map(int, value[1:].split(".")))
+
+          releases = api("releases?per_page=100")
+          release = next((r for r in releases if r["tag_name"] == tag), None)
+          for r in releases:
+              other = r["tag_name"]
+              if not r["draft"] and not r["prerelease"] and re.fullmatch(r"v\d+\.\d+\.\d+", other):
+                  if version(other) > version(tag):
+                      raise SystemExit("A newer version has already been released")
+
+          def check_assets(release):
+              found = set()
+              for asset in release["assets"]:
+                  name = asset["name"]
+                  if (name not in expected or asset["state"] != "uploaded" or
+                      asset["digest"] != "sha256:" + expected[name]):
+                      raise SystemExit("Unexpected or mismatched release asset")
+                  found.add(name)
+              return found
+
+          if release and not release["draft"]:
+              if check_assets(release) != set(expected) or release["prerelease"]:
+                  raise SystemExit("Published version cannot be replaced")
+              print(release["html_url"])
+              raise SystemExit(0)
+
+          if not release:
+              release = api("releases", "POST", tag_name=tag, target_commitish=root,
+                            name="DevHub " + tag, body="", draft=True)
+          endpoint = "releases/" + str(release["id"])
+          missing = sorted(set(expected) - check_assets(release))
+          if missing:
+              subprocess.run(["gh", "release", "upload", tag, *missing, "--repo", repo], check=True)
+          draft = api(endpoint)
+          if not draft["draft"] or check_assets(draft) != set(expected):
+              raise SystemExit("Incomplete release")
+          published = api(endpoint, "PATCH", target_commitish=root, draft=False, prerelease=False,
+                          name="DevHub " + tag, body="", make_latest="true")
+          print(published["html_url"])
+          PY
